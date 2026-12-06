@@ -1,0 +1,73 @@
+# Gemini review of every pull request. Same checks as Dashboard and SMEOutgrown
+# (scripts/gemini-review/prReview.ts), in a form that does not need Node or a
+# self-hosted runner. The job name is "Gemini review".
+#
+# The key is the repository secret GEMINI_API_KEY (the same Google key the Ops Hub
+# validator uses). It is passed to one step, sent to Google in a request header,
+# and never printed. Override the model with the repository variable GEMINI_MODEL.
+#
+# A missing key, Google being down, an unusable reply, or a diff over 400,000
+# characters is a fail. This file does not change branch protection. Making
+# "Gemini review" a required check is the lock already used on Dashboard and
+# SMEOutgrown; do that only after GEMINI_API_KEY is set on the repository.
+name: Gemini review
+
+on:
+  pull_request:
+    branches: [main, master]
+    types: [opened, synchronize, reopened, ready_for_review]
+
+concurrency:
+  group: gemini-review-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  gemini-review:
+    name: Gemini review
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Self-test the reviewer
+        run: python3 scripts/gemini_pr_review.py --self-test
+
+      - name: Gemini checks on the PR diff
+        id: gemini
+        continue-on-error: true
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_MODEL: ${{ vars.GEMINI_MODEL }}
+          BASE: origin/${{ github.base_ref }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+          OUT: gemini-verdict.md
+        run: python3 scripts/gemini_pr_review.py
+
+      - name: Post the verdict on the PR
+        if: always() && hashFiles('gemini-verdict.md') != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          id="$(gh api "repos/$REPO/issues/$PR/comments" --paginate \
+            --jq '[.[] | select(.body | startswith("<!-- gemini-pr-verdict -->"))] | last | .id // empty')"
+          if [ -n "$id" ]; then
+            gh api -X PATCH "repos/$REPO/issues/comments/$id" -F body=@gemini-verdict.md >/dev/null
+          else
+            gh api -X POST "repos/$REPO/issues/$PR/comments" -F body=@gemini-verdict.md >/dev/null
+          fi
+
+      - name: Fail unless Gemini passed
+        if: steps.gemini.outcome != 'success'
+        run: |
+          echo "FAIL: Gemini review did not pass (see the comment on the PR)"
+          exit 1
